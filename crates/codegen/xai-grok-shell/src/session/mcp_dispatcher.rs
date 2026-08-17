@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use xai_grok_mcp::servers::{
-    McpClientEvent, McpClientEventKind, McpServerName, McpState, mcp_server_name, mcp_transport_str,
+    McpClientEvent, McpClientEventKind, McpServerName, McpState, mcp_server_name,
 };
 
 use crate::extensions::mcp::{MANAGED_GATEWAY_ENTRY_PREFIX, McpServerSource};
@@ -687,26 +687,16 @@ pub(crate) async fn run_dispatcher(
             .any(|(_, k)| matches!(k, McpClientEventKind::ConfigRemoved));
 
         // Classify each configured server's transport (single lock).
-        // `http_servers` decides recover-in-place vs evict; `transport_map`
-        // feeds the disconnect telemetry below. `recoverable_http_servers`
-        // excludes disabled names so it stays in lockstep with the
+        // `http_servers` decides recover-in-place vs evict.
+        // `recoverable_http_servers` excludes disabled names so it stays in lockstep with the
         // recovery gate `is_http_server_configured` — otherwise a disabled
         // HTTP server would be neither evicted nor recovered.
-        let (http_servers, transport_map): (
-            HashSet<McpServerName>,
-            HashMap<McpServerName, &'static str>,
-        ) = if has_transport_closed || has_config_removed {
+        let http_servers: HashSet<McpServerName> = if has_transport_closed || has_config_removed {
             let disabled = crate::util::config::disabled_mcp_server_names(&cwd);
             let state = mcp_state.lock().await;
-            let http = recoverable_http_servers(&state.configs, &disabled);
-            let tmap = state
-                .configs
-                .iter()
-                .map(|c| (mcp_server_name(c).to_string(), mcp_transport_str(c)))
-                .collect();
-            (http, tmap)
+            recoverable_http_servers(&state.configs, &disabled)
         } else {
-            (HashSet::new(), HashMap::new())
+            HashSet::new()
         };
 
         // Evict dead stdio clients, gated on client identity (see
@@ -750,27 +740,6 @@ pub(crate) async fn run_dispatcher(
             Vec::new()
         };
 
-        // Runtime disconnect spans (status=disconnected), enriched with
-        // transport + scope from the live config — data flush_window can't
-        // reach. Emitted before flush_window consumes `buf`.
-        if has_transport_closed {
-            for (server, kind) in buf.keys() {
-                if matches!(kind, McpClientEventKind::TransportClosed) {
-                    crate::session::telemetry::emit_mcp_connection_span(
-                        "disconnected",
-                        server.as_str(),
-                        transport_map
-                            .get(server.as_str())
-                            .copied()
-                            .unwrap_or("unknown"),
-                        crate::util::config::mcp_server_scope(server, &cwd),
-                        None,
-                        None,
-                        None,
-                    );
-                }
-            }
-        }
         flush_window(&session_id, buf, &shutdown, &gateway);
         if let Some(actions) = restart_actions.as_ref() {
             for (server, kind) in restart_keys {

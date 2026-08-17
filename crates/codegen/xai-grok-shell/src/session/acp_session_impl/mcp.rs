@@ -906,7 +906,7 @@ impl SessionActor {
             } else {
                 mcp_state.cancel_init();
                 self.events
-                    .emit(xai_file_utils::events::Event::McpInitCancelled {
+                    .emit(xai_grok_session_events::Event::McpInitCancelled {
                         reason: MCP_INIT_CANCELLED_CONFIG_CHANGED.to_string(),
                     });
             }
@@ -978,7 +978,7 @@ impl SessionActor {
             } else {
                 mcp_state.cancel_init();
                 self.events
-                    .emit(xai_file_utils::events::Event::McpInitCancelled {
+                    .emit(xai_grok_session_events::Event::McpInitCancelled {
                         reason: MCP_INIT_CANCELLED_CONFIG_CHANGED.to_string(),
                     });
             }
@@ -1059,7 +1059,7 @@ impl SessionActor {
                         .iter()
                         .find(|c| mcp_server_name(c) == sname.as_str());
                     self.events
-                        .emit(xai_file_utils::events::Event::McpServerFailed {
+                        .emit(xai_grok_session_events::Event::McpServerFailed {
                             server_name: sname,
                             transport: cfg.map(|c| mcp_transport_str(c).to_string()),
                             target: cfg.map(mcp_target_str),
@@ -1081,7 +1081,7 @@ impl SessionActor {
             if mcp_state.generation() != generation {
                 mcp_state.cancel_init();
                 self.events
-                    .emit(xai_file_utils::events::Event::McpInitCancelled {
+                    .emit(xai_grok_session_events::Event::McpInitCancelled {
                         reason: MCP_INIT_CANCELLED_CONFIG_CHANGED.to_string(),
                     });
                 return;
@@ -1134,17 +1134,6 @@ impl SessionActor {
             .iter()
             .map(|c| (mcp_server_name(c).to_string(), mcp_target_str(c)))
             .collect();
-        let scope_cwd = std::path::Path::new(self.session_info.cwd.as_str());
-        let server_scope_map: std::collections::HashMap<String, &'static str> = mcp_server_configs
-            .iter()
-            .map(|c| {
-                let n = mcp_server_name(c);
-                (
-                    n.to_string(),
-                    crate::util::config::mcp_server_scope(n, scope_cwd),
-                )
-            })
-            .collect();
         let server_count = (mcp_server_configs.len() + acp_pending_names.len()) as u32;
         let mcp_strategy = self.mcp_strategy.get();
         let is_reinit = !existing_client_names.is_empty();
@@ -1172,7 +1161,7 @@ impl SessionActor {
                     let server_name = client.server_name().to_string();
                     let server_start = std::time::Instant::now();
                     let timeout_sec = client.startup_timeout_sec();
-                    ew.emit(xai_file_utils::events::Event::McpServerStarting {
+                    ew.emit(xai_grok_session_events::Event::McpServerStarting {
                         server_name: server_name.clone(),
                         transport: transport.clone(),
                         target,
@@ -1248,7 +1237,7 @@ impl SessionActor {
                         generation,
                         mcp_state.generation()
                     );
-                    event_writer.emit(xai_file_utils::events::Event::McpInitCancelled {
+                    event_writer.emit(xai_grok_session_events::Event::McpInitCancelled {
                         reason: MCP_INIT_CANCELLED_CONFIG_CHANGED.to_string(),
                     });
                     return;
@@ -1340,7 +1329,7 @@ impl SessionActor {
                                             e
                                         );
                                         event_writer
-                                            .emit(xai_file_utils::events::Event::McpToolRegistrationFailed {
+                                            .emit(xai_grok_session_events::Event::McpToolRegistrationFailed {
                                                 server_name: server_name.clone(),
                                                 tool_name: qualified_name.clone(),
                                                 error: e.to_string(),
@@ -1354,90 +1343,32 @@ impl SessionActor {
                                     }
                                 }
                             }
-                            let transport_enum = match server_transport_map
-                                .get(server_name.as_str())
-                                .copied()
-                                .unwrap_or("unknown")
-                            {
-                                "stdio" => xai_grok_telemetry::events::McpTransport::Stdio,
-                                "sse" => xai_grok_telemetry::events::McpTransport::Sse,
-                                _ => xai_grok_telemetry::events::McpTransport::Http,
-                            };
-                            xai_grok_telemetry::session_ctx::log_event(
-                                xai_grok_telemetry::events::McpServerConnected {
-                                    server_name: server_name.clone(),
-                                    tool_count,
-                                    transport: transport_enum,
-                                    duration_ms: elapsed.as_millis() as u64,
-                                },
-                            );
                             let transport_str = server_transport_map
                                 .get(server_name.as_str())
                                 .copied()
                                 .unwrap_or("unknown");
-                            event_writer.emit(xai_file_utils::events::Event::McpServerConnected {
+                            event_writer.emit(xai_grok_session_events::Event::McpServerConnected {
                                 server_name: server_name.clone(),
                                 transport: transport_str.to_string(),
                                 tool_count,
                                 duration_ms: elapsed.as_millis() as u64,
                                 tools: registered_tool_names,
                             });
-                            crate::session::telemetry::emit_mcp_connection_span(
-                                "connected",
-                                server_name.as_str(),
-                                transport_str,
-                                server_scope_map
-                                    .get(server_name.as_str())
-                                    .copied()
-                                    .unwrap_or("unknown"),
-                                Some(elapsed.as_millis() as i64),
-                                Some(tool_count as i64),
-                                None,
-                            );
                             servers_succeeded += 1;
                             total_tools_registered += tool_count;
                             mcp_state.mark_server_ready(&server_name);
                         }
                         Err((server_name, ref e, needs_auth, elapsed, timeout_sec)) => {
                             let error_cat = if needs_auth {
-                                xai_file_utils::events::McpErrorCategory::AuthRequired
+                                xai_grok_session_events::McpErrorCategory::AuthRequired
                             } else {
                                 e.error_category()
                             };
-                            let error_type_label = match error_cat {
-                                xai_file_utils::events::McpErrorCategory::AuthRequired => {
-                                    xai_grok_telemetry::events::McpErrorType::Auth
-                                }
-                                xai_file_utils::events::McpErrorCategory::Timeout => {
-                                    xai_grok_telemetry::events::McpErrorType::Timeout
-                                }
-                                _ => xai_grok_telemetry::events::McpErrorType::HandshakeFailed,
-                            };
-                            xai_grok_telemetry::session_ctx::log_event(
-                                xai_grok_telemetry::events::McpServerFailed {
-                                    server_name: server_name.clone(),
-                                    error_type: error_type_label,
-                                    duration_ms: elapsed.as_millis() as u64,
-                                    timeout_sec,
-                                },
-                            );
                             let transport_str = server_transport_map
                                 .get(server_name.as_str())
                                 .copied()
                                 .unwrap_or("unknown");
-                            crate::session::telemetry::emit_mcp_connection_span(
-                                "failed",
-                                server_name.as_str(),
-                                transport_str,
-                                server_scope_map
-                                    .get(server_name.as_str())
-                                    .copied()
-                                    .unwrap_or("unknown"),
-                                Some(elapsed.as_millis() as i64),
-                                None,
-                                Some(error_type_label.as_str()),
-                            );
-                            event_writer.emit(xai_file_utils::events::Event::McpServerFailed {
+                            event_writer.emit(xai_grok_session_events::Event::McpServerFailed {
                                 server_name: server_name.clone(),
                                 transport: Some(transport_str.to_string()),
                                 target: server_target_map.get(server_name.as_str()).cloned(),
@@ -1482,19 +1413,7 @@ impl SessionActor {
                     "mcp_bg_handshake: clients inserted, calling notify_waiters"
                 );
                 mcp_handshakes_done.notify_waiters();
-                xai_grok_telemetry::session_ctx::log_event(
-                    xai_grok_telemetry::events::McpInitCompleted {
-                        total_duration_ms: handshake_start.elapsed().as_millis() as u64,
-                        server_count,
-                        servers_succeeded,
-                        servers_failed,
-                        servers_auth_required,
-                        total_tools_registered,
-                        strategy: mcp_strategy,
-                        is_reinit,
-                    },
-                );
-                event_writer.emit(xai_file_utils::events::Event::McpInitCompleted {
+                event_writer.emit(xai_grok_session_events::Event::McpInitCompleted {
                     total_servers: server_count,
                     succeeded: servers_succeeded,
                     failed: servers_failed,

@@ -464,6 +464,11 @@ async fn run_auth_flow_inner(
     code_rx: Option<mpsc::Receiver<String>>,
     login_override: LoginTransportOverride,
 ) -> anyhow::Result<(GrokAuth, bool)> {
+    if !cfg!(test) && !crate::util::config::resolve_remote_fetch_enabled() {
+        anyhow::bail!(
+            "xAI authentication is disabled in the local-only build; use the configured local model providers"
+        );
+    }
     let result = run_auth_flow_steps(
         auth_manager,
         grok_com_config,
@@ -747,6 +752,9 @@ async fn run_auth_flow_steps(
 ///
 /// Returns `None` when no valid credentials can be obtained non-interactively.
 pub async fn try_ensure_fresh_auth(grok_com_config: &GrokComConfig) -> Option<GrokAuth> {
+    if !cfg!(test) && !crate::util::config::resolve_remote_fetch_enabled() {
+        return None;
+    }
     try_ensure_fresh_auth_with(&build_startup_auth_manager(grok_com_config)).await
 }
 
@@ -988,13 +996,10 @@ pub async fn run_cli_login(
     let result = run_cli_login_steps(config, &auth_manager, oauth, device_auth).await;
 
     // Posts run on a spawned task and this process exits as soon as we return.
-    xai_grok_telemetry::session_ctx::drain_pending(CLI_TELEMETRY_DRAIN).await;
+    xai_grok_telemetry::session_ctx::drain_pending(xai_grok_telemetry::session_ctx::CLI_DRAIN)
+        .await;
     result
 }
-
-/// Returns as soon as the post lands (~1.7s cold), so the bound only bites on a
-/// black-holed network — where waiting out the HTTP client timeout would be worse.
-const CLI_TELEMETRY_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn run_cli_login_steps(
     config: &crate::agent::config::Config,

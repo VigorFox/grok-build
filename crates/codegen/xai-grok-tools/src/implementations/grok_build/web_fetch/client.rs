@@ -211,6 +211,11 @@ impl WebFetchClient {
                 },
             )
             .await;
+        if require_citable_web_research() && !has_usable_evidence_content(&processed.content) {
+            return Err(WebFetchError::InsufficientEvidenceContent {
+                url: final_url.clone(),
+            });
+        }
         let was_truncated = processed.was_truncated;
 
         let output = WebFetchOutput::Content(WebFetchContent {
@@ -277,6 +282,37 @@ impl WebFetchClient {
             inline_fallback: overflow.path_free_content,
         }
     }
+}
+
+/// Local agent mode treats page fetches as evidence, not merely successful HTTP
+/// transactions. Dynamic shells and anti-bot pages frequently return 200 while
+/// providing no factual content; accepting those as sources invites the model
+/// to invent the missing details.
+fn require_citable_web_research() -> bool {
+    std::env::var("GROK_REQUIRE_WEB_EVIDENCE")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+fn has_usable_evidence_content(content: &str) -> bool {
+    const MIN_EVIDENCE_CHARS: usize = 240;
+    const CHALLENGE_MARKERS: &[&str] = &[
+        "please enable javascript",
+        "please enable js",
+        "disable any ad blocker",
+        "disable your ad blocker",
+        "checking your browser",
+        "verify you are human",
+        "captcha",
+    ];
+
+    let compact = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() < MIN_EVIDENCE_CHARS {
+        return false;
+    }
+    let lower = compact.to_ascii_lowercase();
+    !CHALLENGE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1529,5 +1565,20 @@ mod tests {
         assert_eq!(media_extension("image/x-custom"), "bin");
         assert_eq!(media_extension("video/x-custom"), "bin");
         assert_eq!(media_extension("application/octet-stream"), "bin");
+    }
+
+    #[test]
+    fn evidence_gate_rejects_dynamic_shell_and_challenge_pages() {
+        assert!(!has_usable_evidence_content("SpaceX"));
+        assert!(!has_usable_evidence_content(
+            "Please enable JavaScript and disable any ad blocker before continuing."
+        ));
+    }
+
+    #[test]
+    fn evidence_gate_accepts_substantive_source_text() {
+        let source =
+            "A verified source reports the test event, its date, and its stated objectives. ";
+        assert!(has_usable_evidence_content(&source.repeat(5)));
     }
 }

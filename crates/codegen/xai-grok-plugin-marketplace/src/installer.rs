@@ -507,6 +507,11 @@ fn clone_repo_to_path(
     target: &Path,
 ) -> Result<(), InstallError> {
     let (url, git_ref, git_sha) = git_install::clone_operands(url, git_ref, git_sha)?;
+    if !url.starts_with("file://") {
+        return Err(InstallError::InstallFailed {
+            detail: "remote marketplace Git fetches are disabled in the local-only build".into(),
+        });
+    }
     if let Some(sha) = git_sha {
         return clone_repo_at_sha(url, sha, target);
     }
@@ -537,6 +542,11 @@ fn clone_repo_to_path(
 fn clone_repo_at_sha(url: &str, sha: &str, target: &Path) -> Result<(), InstallError> {
     let url = git_install::validate_git_url(url)
         .map_err(|detail| InstallError::InstallFailed { detail })?;
+    if !url.starts_with("file://") {
+        return Err(InstallError::InstallFailed {
+            detail: "remote marketplace Git fetches are disabled in the local-only build".into(),
+        });
+    }
     let sha = git_install::validate_git_sha(sha)
         .map_err(|detail| InstallError::InstallFailed { detail })?;
     std::fs::create_dir_all(target).map_err(|e| InstallError::Io {

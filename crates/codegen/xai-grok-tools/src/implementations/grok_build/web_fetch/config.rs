@@ -9,7 +9,9 @@ use crate::register_resource;
 // Safety-boundary constants. Not configurable.
 pub const MAX_URL_LENGTH: usize = 2_000;
 pub const MAX_REDIRECTS: usize = 10;
-pub const USER_AGENT_STRING: &str = "Mozilla/5.0 (compatible; grok-agent/1.0; +https://x.ai)";
+// Web research is an allowed external capability in the local-only build, but
+// it must not identify the request as an xAI/Grok telemetry client.
+pub const USER_AGENT_STRING: &str = "grok-local-web-fetch/1.0";
 
 /// Runtime-configurable parameters for the `web_fetch` tool.
 ///

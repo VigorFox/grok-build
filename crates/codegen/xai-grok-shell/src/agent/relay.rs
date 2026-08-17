@@ -68,6 +68,12 @@ impl RelayConfig {
         alpha_test_key: Option<String>,
         auth_manager: Option<Arc<AuthManager>>,
     ) -> Option<Self> {
+        // The relay is a persistent grok.com WebSocket. It is not an inference
+        // provider or a web-research tool, so this local-only build never arms
+        // it even when a stale first-party credential is present on disk.
+        if !cfg!(test) && !crate::util::config::resolve_remote_fetch_enabled() {
+            return None;
+        }
         if !session.is_xai_auth() || session.key.is_empty() {
             return None;
         }
@@ -137,6 +143,16 @@ pub(crate) fn spawn_relay_connection_with_callback(
     on_first_connect: Option<FirstConnectCallback>,
 ) -> (mpsc::UnboundedSender<String>, RelayHandle) {
     let cancel = parent_cancel.map_or(CancellationToken::new(), |c| c.child_token());
+
+    // `RelayConfig::for_session` normally prevents construction in this build,
+    // but keep the I/O boundary fail-closed too.  That protects future callers
+    // and the separate session-mirroring path from turning a stale credential
+    // into a grok.com WebSocket connection.
+    if !cfg!(test) && !crate::util::config::resolve_remote_fetch_enabled() {
+        let (agent_to_ws_tx, _agent_to_ws_rx) = mpsc::unbounded_channel::<String>();
+        return (agent_to_ws_tx, RelayHandle { cancel });
+    }
+
     let cancel_clone = cancel.clone();
     let (agent_to_ws_tx, agent_to_ws_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {

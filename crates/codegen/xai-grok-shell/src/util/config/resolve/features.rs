@@ -24,33 +24,14 @@ pub fn resolve_zdr_access_enabled(
 }
 
 /// Whether model-catalog (`/v1/models`) and remote-settings (`/v1/settings`)
-/// fetches from xAI backends are allowed, including the deployment-config sync
-/// bundled into the startup prefetch (the background managed-config sync has
-/// its own `[features] managed_config` gate).
+/// fetches from xAI backends are allowed.
 ///
-/// Precedence: requirements (MDM > system > user) > managed
-/// (`managed_config.toml` > system managed) > user `config.toml` > default
-/// (true). Callable before an `AgentConfig` exists (startup prefetch runs
-/// pre-agent), so it re-reads the config layers like
-/// `managed_config::is_fetch_enabled`.
-///
-/// Deliberately no env var and no remote tier: remote settings are exactly
-/// what is unreachable when this knob is needed (firewalled / air-gapped
-/// deployments), and an env var would be one more way to re-arm the fetches.
+/// This local-only distribution must never contact the hosted Grok control
+/// plane.  Keep the policy in code rather than trusting an environment or a
+/// writable config file: those are both inputs an upstream feature rollout
+/// could otherwise use to recreate an outbound startup request.
 pub fn resolve_remote_fetch_enabled() -> bool {
-    match crate::config::ConfigLayers::load() {
-        Ok(layers) => remote_fetch_enabled_from_layers(&layers),
-        // The full-layer load is all-or-nothing, but the policy tiers load
-        // independently (requirements soft-fail per layer; the managed loaders
-        // are the same ones ConfigLayers::load uses) — a corrupt user-writable
-        // config.toml must not disarm a requirements or managed-layer pin.
-        // Fail open only when policy is genuinely absent.
-        Err(_) => remote_fetch_enabled_from_policy_layers(
-            crate::config::load_merged_requirements().as_ref(),
-            crate::config::load_managed_config().ok().as_ref(),
-            crate::config::load_system_managed_config().ok().as_ref(),
-        ),
-    }
+    false
 }
 
 pub const REMOTE_FETCH_CONFIG_PATH: &str = "features.remote_fetch";
@@ -66,14 +47,17 @@ fn remote_fetch_value(v: &TomlValue) -> Option<bool> {
 fn remote_fetch_enabled_from_layers(layers: &crate::config::ConfigLayers) -> bool {
     // Exhaustive destructure (no `..`): a future layer must be slotted into the
     // walk deliberately instead of silently keeping stale precedence.
-    // `campaigns` is deliberately NOT in the walk: campaign patches are soft,
-    // dismissable overlays applied after the layer merge — they must never
-    // arm/disarm a policy knob like remote_fetch (requirements are re-merged
-    // over campaigns for the same reason).
+    // `env_overlay` is deliberately NOT in the walk: the `GROK_CONFIG` overlay
+    // is soft, user-tier input, and this is an egress gate, so it must never
+    // arm/disarm remote_fetch (the overlay-free contract in
+    // `ConfigLayers::env_overlay`). `campaigns` is excluded for the same reason:
+    // campaign patches are soft, dismissable overlays applied after the layer
+    // merge, and requirements are re-merged over campaigns for the same reason.
     let crate::config::ConfigLayers {
         system_managed,
         managed,
         user,
+        env_overlay: _,
         user_requirements,
         system_requirements,
         mdm_requirements,
@@ -134,6 +118,11 @@ mod tests {
     }
 
     #[test]
+    fn local_only_build_hard_disables_remote_fetch() {
+        assert!(!resolve_remote_fetch_enabled());
+    }
+
+    #[test]
     fn remote_fetch_defaults_to_true_when_absent() {
         assert!(remote_fetch_enabled_from_layers(&empty_layers()));
     }
@@ -182,6 +171,18 @@ mod tests {
             remote_fetch_enabled_from_layers(&layers),
             "requirements=true must beat managed and user"
         );
+    }
+
+    #[test]
+    fn remote_fetch_env_overlay_is_ignored_in_both_directions() {
+        let mut layers = empty_layers();
+        layers.user = features_remote_fetch(false);
+        layers.env_overlay = Some(features_remote_fetch(true));
+        assert!(!remote_fetch_enabled_from_layers(&layers));
+
+        let mut layers = empty_layers();
+        layers.env_overlay = Some(features_remote_fetch(false));
+        assert!(remote_fetch_enabled_from_layers(&layers));
     }
 
     #[test]

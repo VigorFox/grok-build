@@ -396,6 +396,20 @@ pub fn clone_operands<'a>(
     Ok((url, git_ref, git_sha))
 }
 
+/// The local-only Grok Build distribution permits plugins copied from disk, but
+/// never lets plugin management turn into an unbounded network client.  A
+/// `file://` repository is still local filesystem I/O; all other Git remotes
+/// (HTTPS, SSH, git protocol, and helper transports) are rejected before a
+/// subprocess is spawned.
+fn ensure_local_git_source(url: &str) -> Result<(), InstallError> {
+    if url.trim().starts_with("file://") {
+        return Ok(());
+    }
+    Err(InstallError::InstallFailed {
+        detail: "remote plugin Git fetches are disabled in the local-only build".into(),
+    })
+}
+
 /// Clone a git repo using the `git` CLI (supports shallow clone, SSH, etc.;
 /// optionally SHA-pinned via `git_sha`).
 fn clone_repo(
@@ -405,6 +419,7 @@ fn clone_repo(
     target: &Path,
 ) -> Result<(), InstallError> {
     let (url, git_ref, git_sha) = clone_operands(url, git_ref, git_sha)?;
+    ensure_local_git_source(url)?;
     if let Some(sha) = git_sha {
         if git_ref.is_some() {
             tracing::debug!(git_ref, sha, "git_sha takes precedence over git_ref");
@@ -445,6 +460,7 @@ fn clone_repo(
 
 fn clone_repo_at_sha(url: &str, sha: &str, target: &Path) -> Result<(), InstallError> {
     let url = validate_git_url(url).map_err(|detail| InstallError::InstallFailed { detail })?;
+    ensure_local_git_source(url)?;
     let sha = validate_git_sha(sha).map_err(|detail| InstallError::InstallFailed { detail })?;
 
     tracing::info!(url, sha, target = %target.display(), "cloning plugin repo at SHA");
@@ -723,6 +739,7 @@ pub fn update_repo(
             commit,
             subdir,
         } => {
+            ensure_local_git_source(url)?;
             // Check if pinned
             if let Some(r) = git_ref {
                 // Heuristic: if the ref looks like a commit hash
@@ -812,6 +829,14 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> 
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn local_only_build_rejects_remote_plugin_git_sources() {
+        let err = ensure_local_git_source("https://example.com/plugin.git")
+            .expect_err("remote plugin Git must not be reachable");
+        assert!(matches!(err, InstallError::InstallFailed { .. }));
+        assert!(ensure_local_git_source("file:///private/tmp/plugin.git").is_ok());
+    }
 
     #[test]
     fn repo_key_distinct_per_git_subdir_and_bare_unchanged() {

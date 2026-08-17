@@ -115,6 +115,13 @@ pub(crate) enum ToolLoop {
     HookDenied {
         hook_name: String,
     },
+    /// A configured fail-closed research gate found that every web search in
+    /// this batch failed or produced no citable source. The turn must end with
+    /// a framework-generated availability notice rather than letting the
+    /// model fill the gap from its parametric memory.
+    WebResearchUnavailable {
+        attempts: usize,
+    },
 }
 
 /// Why the TodoGate fired. Single variant today; kept as an enum so

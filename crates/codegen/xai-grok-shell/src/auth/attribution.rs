@@ -312,6 +312,12 @@ pub(crate) fn record_auth_401(
     consumer: &str,
     sent_bearer: Option<&str>,
 ) {
+    // Defense in depth for the local-only distribution. This prevents both
+    // the local attribution log and any tracing exporter from receiving auth
+    // metadata, even if a future caller recreates an attribution callback.
+    if !cfg!(test) {
+        return;
+    }
     let payload = compute_attribution_payload(auth_manager, consumer, sent_bearer);
 
     // Sink 1 -- local file (~/.grok/logs/unified.jsonl) + scrubbed

@@ -56,6 +56,9 @@ pub enum WebFetchError {
 
     #[error("content body does not match claimed content type {content_type} from {url}")]
     ContentTypeMismatch { content_type: String, url: String },
+
+    #[error("page did not yield enough readable source content to support factual claims: {url}")]
+    InsufficientEvidenceContent { url: String },
 }
 
 /// Extra recovery guidance appended to an [`WebFetchError::SsrfBlocked`] message.

@@ -402,41 +402,10 @@ fn managed_config_sync_interval() -> std::time::Duration {
     std::time::Duration::from_secs(5 * 60)
 }
 
-/// Periodically sync managed config in the background. Best-effort.
-pub fn spawn_sync(cancel: tokio_util::sync::CancellationToken) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(managed_config_sync_interval());
-        interval.tick().await; // skip immediate first tick
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = interval.tick() => {}
-            }
-
-            // Clear a logged-out team's files before deciding to fetch, so
-            // stale enforced policy never outlives the tick.
-            clear_orphan();
-            // Raise the floor each tick so a long offline session keeps recording
-            // observed time; otherwise a later rollback could make an expired policy
-            // read valid.
-            bump_managed_rollback_floor();
-
-            if !crate::config::is_managed_config_stale_for(&current_serving_identity())
-                || !is_fetch_enabled()
-            {
-                continue;
-            }
-
-            match sync().await {
-                Ok(true) => tracing::info!("background managed config sync: updated"),
-                Ok(false) => {}
-                Err(e) => tracing::debug!("background managed config sync failed: {e}"),
-            }
-        }
-
-        tracing::debug!("managed config sync task stopped");
-    });
+/// Managed-config refresh is intentionally absent from the local-only build.
+pub fn spawn_sync(_cancel: tokio_util::sync::CancellationToken) {
+    // Keep the call site intact for upstream compatibility, but do not start a
+    // future background loop that could regain a network request.
 }
 
 /// Deployment id reported for `deployment_key` on chat requests, credential
@@ -476,22 +445,30 @@ fn deployment_key_fingerprint(key: &str) -> String {
     blake3::hash(key.as_bytes()).to_hex().to_string()
 }
 
-/// Whether managed config fetching is enabled (env > config.toml > default true).
-/// Callers doing auto-fetch should check this; explicit user actions (grok setup) skip it.
+/// Whether managed config fetching is enabled.
+///
+/// The local-only distribution never contacts the deployment-config service.
+/// This is deliberately not configurable: a deployment key, remote setting,
+/// or inherited environment variable must not recreate an outbound request.
 pub fn is_fetch_enabled() -> bool {
-    if let Some(v) = crate::agent::config::env_bool("GROK_MANAGED_CONFIG") {
-        return v;
-    }
-    crate::config::load_effective_config()
-        .ok()
-        .and_then(|cfg| cfg.get("features")?.get("managed_config")?.as_bool())
-        .unwrap_or(true)
+    false
+}
+
+/// `[features] managed_config` from the raw (overlay-free) config layers, or
+/// `None` when unset. Split out so the overlay-free contract is unit-testable
+/// without touching disk.
+fn managed_config_enabled_from_layers(layers: &crate::config::ConfigLayers) -> Option<bool> {
+    layers
+        .effective_config_base_without_overlay()
+        .get("features")?
+        .get("managed_config")?
+        .as_bool()
 }
 
 /// Fetch managed config + requirements and write to `~/.grok/`, trying the
 /// deployment key first, then a signed-in team. `Ok(false)` when neither applies.
 pub async fn sync() -> Result<bool, ManagedConfigError> {
-    Ok(sync_with_budget(SyncBudget::Standard, None).await?.wrote)
+    Ok(false)
 }
 
 struct SyncOutcome {
@@ -557,6 +534,12 @@ async fn fetch_for_principal(
     budget: SyncBudget,
     team_override: Option<GrokAuth>,
 ) -> Result<FetchedConfig, ManagedConfigError> {
+    // Keep the request-producing primitive inert even if a future caller
+    // bypasses the public sync/setup entry points.  Unit fixtures retain the
+    // upstream transport behavior; production has no managed-config egress.
+    if !cfg!(test) && !is_fetch_enabled() {
+        return Ok(FetchedConfig::NoPrincipal);
+    }
     let max_attempts = budget.max_attempts();
     // Resolve from the merged config (managed_config_url > cli_chat_proxy_base_url,
     // including the enterprise single-endpoint derivation) so endpoint overrides
@@ -1094,6 +1077,11 @@ pub struct SetupReport {
 /// Fetches the report behind `grok setup --json` without writing anything:
 /// no artifacts, no signature sidecar, no sync marker.
 pub async fn fetch_setup_report() -> Result<SetupReport, ManagedConfigError> {
+    if !is_fetch_enabled() {
+        return Err(ManagedConfigError::RequestFailed(
+            "managed-config network access is disabled in the local-only build".into(),
+        ));
+    }
     let (source, body) = match fetch_for_principal(SyncBudget::Standard, None).await? {
         FetchedConfig::DeploymentKey { body, .. } => (Some("deploymentKey"), body),
         FetchedConfig::Team { body, .. } => (Some("teamOauth"), body),
@@ -1122,6 +1110,9 @@ pub async fn fetch_setup_report() -> Result<SetupReport, ManagedConfigError> {
 /// Run the `grok setup` sync for the current principal. The caller must check
 /// [`has_principal`] first and render the no-principal guidance.
 pub async fn run_setup() -> SetupOutcome {
+    if !is_fetch_enabled() {
+        return SetupOutcome::Skipped;
+    }
     match sync_with_budget(SyncBudget::Standard, None).await {
         // A rejected envelope persisted nothing — reporting Installed would mask a
         // fetch the gate is about to refuse.

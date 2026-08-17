@@ -74,6 +74,11 @@ pub(crate) async fn single_check(
     alpha_test_key: Option<&str>,
     user_id: &str,
 ) -> Option<UnblockResult> {
+    // Subscription polling calls the hosted `/user` endpoint. Keep test
+    // fixtures available, but make the production local-only path inert.
+    if !cfg!(test) && !crate::util::config::resolve_remote_fetch_enabled() {
+        return None;
+    }
     let user_url = format!("{}/user?include=subscription", proxy_base_url);
     let http_client = crate::http::shared_client();
     let auth = auth_manager.current()?;

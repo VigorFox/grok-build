@@ -6,39 +6,6 @@ pub(crate) use permission::*;
 
 use xai_grok_telemetry::events::SessionHarness;
 
-/// Emit an `mcp.server_connection` span. `duration_ms` / `tool_count` /
-/// `error_type` are status-specific; pass `None` when not applicable.
-pub(crate) fn emit_mcp_connection_span(
-    status: &str,
-    server_name: &str,
-    transport_type: &str,
-    server_scope: &str,
-    duration_ms: Option<i64>,
-    tool_count: Option<i64>,
-    error_type: Option<&str>,
-) {
-    let span = tracing::info_span!(
-        "mcp.server_connection",
-        status,
-        server_name,
-        transport_type,
-        server_scope,
-        duration_ms = tracing::field::Empty,
-        tool_count = tracing::field::Empty,
-        error_type = tracing::field::Empty,
-    );
-    if let Some(d) = duration_ms {
-        span.record("duration_ms", d);
-    }
-    if let Some(t) = tool_count {
-        span.record("tool_count", t);
-    }
-    if let Some(e) = error_type {
-        span.record("error_type", e);
-    }
-    span.in_scope(|| {});
-}
-
 /// Provenance for `skill.activated`'s `skill_source`: project (under `cwd`),
 /// user (under `$HOME`), else bundled. Paths are canonicalized (symlinked cwd
 /// like macOS `/tmp` vs `/private/tmp`); when both roots match, the deepest
@@ -131,6 +98,7 @@ pub(crate) struct SessionHarnessMetrics {
     pub mcp_server_names: Vec<String>,
     pub lsp_server_names: Vec<String>,
     pub memory_enabled: bool,
+    pub memory_retrieval_mode: xai_grok_telemetry::events::MemoryRetrievalMode,
     pub auto_update: Option<bool>,
     pub cwd: String,
     /// Filled from the built agent's bridge so `into_event` doesn't re-walk the disk.
@@ -201,6 +169,7 @@ impl SessionHarnessMetrics {
             hook_names,
             agents_md_dir_names,
             memory_enabled: self.memory_enabled,
+            memory_retrieval_mode: self.memory_retrieval_mode,
             // Same signal `SessionNew` carries; recomputed here because this
             // event is built off-thread, after spawn (cheap: repo discovery).
             is_git_repo: xai_grok_telemetry::context::collect_git_context(&self.cwd).is_git_repo,
