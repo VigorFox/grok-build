@@ -134,15 +134,17 @@ require_pattern "crates/codegen/xai-grok-shell/src/session/acp_session_impl/spaw
 require_pattern "crates/codegen/xai-grok-shell/src/session/acp_session.rs" \
   "managed MCP gateway tools are disabled in the local-only build"
 
-# The launcher must not inherit credentials, reporters, or optional local MCP
-# event recording from the surrounding environment.
+# The optional on-disk launcher must not inherit credentials, reporters, or
+# optional local MCP event recording. It is gitignored (machine-specific).
 launcher="grok-local"
-require_pattern "$launcher" "unset XAI_API_KEY GROK_CODE_XAI_API_KEY GROK_AUTH_PROVIDER_COMMAND"
-require_pattern "$launcher" "export GROK_TELEMETRY_ENABLED=0"
-require_pattern "$launcher" "export GROK_TELEMETRY_TRACE_UPLOAD=0"
-require_pattern "$launcher" "export GROK_EXTERNAL_OTEL=0"
-require_pattern "$launcher" "export GROK_ERROR_REPORTING=0"
-require_pattern "$launcher" "export GROK_WORKSPACE_EVENTS_ENABLED=0"
-require_pattern "$launcher" "export OTEL_TRACES_EXPORTER=none"
+if [[ -f "$launcher" ]]; then
+  require_pattern "$launcher" "unset XAI_API_KEY GROK_CODE_XAI_API_KEY GROK_AUTH_PROVIDER_COMMAND"
+  require_pattern "$launcher" "export GROK_TELEMETRY_ENABLED=0"
+  require_pattern "$launcher" "export GROK_TELEMETRY_TRACE_UPLOAD=0"
+  require_pattern "$launcher" "export GROK_EXTERNAL_OTEL=0"
+  require_pattern "$launcher" "export GROK_ERROR_REPORTING=0"
+  require_pattern "$launcher" "export GROK_WORKSPACE_EVENTS_ENABLED=0"
+  require_pattern "$launcher" "export OTEL_TRACES_EXPORTER=none"
+fi
 
 echo "local-only policy check passed"

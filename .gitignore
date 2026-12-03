@@ -1,3 +1,8 @@
 /target
 **/*.rs.bk
 .DS_Store
+
+# Machine-specific local LLM deploy and runtime home. Keep on disk; do not publish.
+/grok-local
+/LOCAL_DEEPSEEK.md
+/local/
