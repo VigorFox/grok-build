@@ -38,6 +38,9 @@ detector kinds:
 
 Use generated_full.txt + context_text.txt for embedding / geometry probes.
 The cut is meta.cut_byte_offset into generated_full.txt.
+
+Retention: at most 30 dumps (GROK_TAIL_REPETITION_DUMP_MAX; 0 = unlimited).
+A new dump deletes the oldest extras.
 ";
 
 pub(crate) struct TailRepetitionDump<'a> {
@@ -100,6 +103,8 @@ pub(crate) fn dump_enabled() -> bool {
     }
 }
 
+const DEFAULT_MAX_DUMPS: usize = 30;
+
 pub(crate) fn dump_root() -> PathBuf {
     if let Ok(dir) = std::env::var("GROK_TAIL_REPETITION_DUMP_DIR")
         && !dir.is_empty()
@@ -107,6 +112,17 @@ pub(crate) fn dump_root() -> PathBuf {
         return PathBuf::from(dir);
     }
     grok_home().join("dumps").join("tail-repetition")
+}
+
+fn dump_max() -> Option<usize> {
+    match std::env::var("GROK_TAIL_REPETITION_DUMP_MAX") {
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(0) => None,
+            Ok(n) => Some(n),
+            Err(_) => Some(DEFAULT_MAX_DUMPS),
+        },
+        Err(_) => Some(DEFAULT_MAX_DUMPS),
+    }
 }
 
 fn grok_home() -> PathBuf {
@@ -287,7 +303,46 @@ fn dump_tail_repetition_inner(dump: TailRepetitionDump<'_>) -> std::io::Result<P
         write_json(&dir.join("request.json"), &snapshot)?;
     }
 
+    prune_old_dumps(&dump_root(), &dir);
     Ok(dir)
+}
+
+fn prune_old_dumps(root: &Path, keep: &Path) {
+    let Some(max) = dump_max() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let overflow = dirs.len().saturating_sub(max);
+    for (_, path) in dirs
+        .into_iter()
+        .filter(|(_, path)| path != keep)
+        .take(overflow)
+    {
+        if let Err(err) = fs::remove_dir_all(&path) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to prune old tail-repetition snapshot"
+            );
+        }
+    }
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
@@ -479,6 +534,56 @@ mod tests {
         unsafe {
             std::env::remove_var("GROK_TAIL_REPETITION_DUMP");
             std::env::remove_var("GROK_TAIL_REPETITION_DUMP_DIR");
+        }
+    }
+
+    #[test]
+    fn prunes_oldest_dumps_beyond_max() {
+        let _guard = DUMP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("grok-tail-dump-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        for name in ["old-a", "old-b", "old-c"] {
+            fs::create_dir_all(tmp.join(name)).unwrap();
+        }
+        unsafe {
+            std::env::set_var("GROK_TAIL_REPETITION_DUMP", "1");
+            std::env::set_var("GROK_TAIL_REPETITION_DUMP_DIR", &tmp);
+            std::env::set_var("GROK_TAIL_REPETITION_DUMP_MAX", "2");
+        }
+        let unit = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX";
+        let unit = format!("{unit}XXXX");
+        let body = unit.repeat(4);
+        let hit = xai_grok_sampling_types::detect_response_tail_repetition(&body).expect("cycle");
+        let path = dump_tail_repetition(TailRepetitionDump {
+            request_id: &RequestId::from("req-prune"),
+            api_backend: "responses",
+            channel: "thinking",
+            hit: &hit,
+            generated_full: &body,
+            generated_kept: &hit.truncated,
+            response_so_far: "",
+            request: None,
+            chunk_index: 1,
+            detector: None,
+        })
+        .expect("dump");
+        let remaining: Vec<_> = fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(remaining.len(), 2, "kept {remaining:?}");
+        assert!(path.is_dir());
+        assert!(
+            remaining.iter().any(|n| n == path.file_name().unwrap()),
+            "newest dump must survive prune"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        unsafe {
+            std::env::remove_var("GROK_TAIL_REPETITION_DUMP");
+            std::env::remove_var("GROK_TAIL_REPETITION_DUMP_DIR");
+            std::env::remove_var("GROK_TAIL_REPETITION_DUMP_MAX");
         }
     }
 }
