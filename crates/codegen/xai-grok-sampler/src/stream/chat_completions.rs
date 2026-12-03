@@ -1,7 +1,7 @@
 //! Layer-2 stream transform for the Chat Completions API.
 //!
-//! Consumes a raw `ChatCompletionChunk` stream and produces
-//! [`SamplingEvent`]s. Pure: no I/O, no shell coupling.
+//! Consumes a raw `ChatCompletionChunk` stream and produces [`SamplingEvent`]s.
+//! Pure: no I/O, no shell coupling.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -10,41 +10,45 @@ use futures_util::StreamExt;
 use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::{
-    AssistantItem, ChatCompletionChunk, ConversationItem, ConversationResponse,
-    ResponseModelMetadata, SamplingError, StopReason, TokenUsage, ToolCall,
+    AssistantItem, ChatCompletionChunk, ConversationItem, ConversationRequest,
+    ConversationResponse, DoomLoopSignal, ResponseModelMetadata, SamplingError, StopReason,
+    TokenUsage, ToolCall, detect_response_tail_repetition, detect_thinking_tail_repetition,
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
 use crate::metrics::InferenceLatencyStats;
 use crate::types::RequestId;
 
-/// Transform a raw Chat Completions chunk stream into a stream of
-/// [`SamplingEvent`]s.
-///
-/// The output stream emits exactly one terminal event per request:
-/// [`SamplingEvent::Completed`] on normal stream end, or
-/// [`SamplingEvent::Failed`] on error / idle timeout. Callers must not
-/// consume past the terminal event (the implementation `return`s after
-/// yielding it).
-///
-/// `idle_timeout` covers two cases:
-/// 1. The transport stops yielding chunks at all (`tokio::time::timeout`).
-/// 2. The transport keeps yielding empty / keepalive chunks but no
-///    meaningful content (separate `last_content_chunk_at` timer).
-///
-/// Both produce `SamplingEvent::Failed { kind: IdleTimeout }`.
+/// The output stream emits exactly one terminal event per request.
+/// Callers must not consume past the terminal event (the implementation `return`s after yielding it).
 pub fn stream_chat_completions<'a>(
     raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
     model_metadata: Option<ResponseModelMetadata>,
     request_id: RequestId,
     idle_timeout: Duration,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_chat_completions_with_request(raw_stream, model_metadata, request_id, idle_timeout, None)
+}
+
+pub(crate) fn stream_chat_completions_with_request<'a>(
+    raw_stream: BoxStream<'a, Result<ChatCompletionChunk, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    request: Option<&'a ConversationRequest>,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
+        let decode_region = crate::span_timing::Region::from_span(tracing::info_span!(
+            "sampling.stream_decode",
+            ttft_ms = tracing::field::Empty,
+            ttlb_ms = tracing::field::Empty,
+            output_tokens = tracing::field::Empty,
+            chunk_count = tracing::field::Empty,
+        ));
         let stream_start = Instant::now();
         let mut chunk_timestamps: Vec<Instant> = Vec::new();
 
-        // Emit StreamStarted before reading any chunks so subscribers
-        // can record TTFB / TTLB baselines.
+        // Emit StreamStarted before reading any chunks so subscribers can record TTFB / TTLB baselines
         yield SamplingEvent::StreamStarted {
             request_id: request_id.clone(),
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
@@ -69,27 +73,23 @@ pub fn stream_chat_completions<'a>(
 
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
+        let mut doom_loop_signals: Vec<DoomLoopSignal> = Vec::new();
+        let mut truncated_for_repetition = false;
         // Tool call deltas keyed by positional index. Each entry is
         // (id, name, arguments_buffer); the first chunk for an index
         // carries id+name and starts the arguments buffer, subsequent
         // chunks append to arguments only.
         let mut tool_call_acc: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
 
-        // Index counter spanning text + reasoning chunks (matches the
-        // shell's chunk_index used for notification correlation).
+        // Index counter spanning text and reasoning chunks (matches the shell's chunk_index used for notification correlation)
         let mut chunk_index: u64 = 0;
-        // Separate counter for AgentMessageChunk (text-only) emissions;
-        // mirrored onto ConversationResponse.message_chunks_emitted so
-        // downstream can detect lost-streaming-events scenarios.
+        // Separate counter for AgentMessageChunk (text-only) emissions
+        // Mirrored onto ConversationResponse.message_chunks_emitted so downstream can detect lost streaming events
         let mut message_chunk_count: u64 = 0;
 
-        // Content-aware idle timer: the outer
-        // `tokio::time::timeout(idle_timeout, stream.next())` already
-        // catches "transport stops yielding chunks". This second timer
-        // catches the more subtle case where the model keeps emitting
-        // keepalive / empty-delta SSE events that satisfy the outer
-        // timer but make no real progress -- some inference engines
-        // do exactly that.
+        // The outer `tokio::time::timeout(idle_timeout, stream.next())` already catches a transport that stops yielding chunks
+        // This second timer catches the model emitting keepalive or empty-delta SSE events: they satisfy the outer timer but make no real progress
+        // Some inference engines do exactly that
         let mut last_content_chunk_at = Instant::now();
 
         let mut stream = raw_stream;
@@ -172,6 +172,30 @@ pub fn stream_chat_completions<'a>(
                         text,
                         chunk_index,
                     };
+                    if let Some(hit) = detect_response_tail_repetition(&content_acc) {
+                        tracing::warn!(
+                            period_chars = hit.period_chars,
+                            repeats = hit.repeats,
+                            "chat completions: truncating greedy response tail repetition"
+                        );
+                        crate::tail_repetition_dump::dump_tail_repetition(
+                            crate::tail_repetition_dump::TailRepetitionDump {
+                                request_id: &request_id,
+                                api_backend: "chat_completions",
+                                channel: "response",
+                                hit: &hit,
+                                generated_full: &content_acc,
+                                generated_kept: &hit.truncated,
+                                response_so_far: &content_acc,
+                                request,
+                                chunk_index,
+                                detector: None,
+                            },
+                        );
+                        content_acc = hit.truncated;
+                        doom_loop_signals.push(hit.signal);
+                        truncated_for_repetition = true;
+                    }
                 }
 
                 if let Some(thought) = delta.reasoning_content
@@ -192,6 +216,34 @@ pub fn stream_chat_completions<'a>(
                         text: thought,
                         chunk_index,
                     };
+                    if let Some(hit) = detect_thinking_tail_repetition(&reasoning_acc) {
+                        tracing::warn!(
+                            period_chars = hit.period_chars,
+                            repeats = hit.repeats,
+                            "chat completions: truncating greedy thinking tail repetition"
+                        );
+                        crate::tail_repetition_dump::dump_tail_repetition(
+                            crate::tail_repetition_dump::TailRepetitionDump {
+                                request_id: &request_id,
+                                api_backend: "chat_completions",
+                                channel: "thinking",
+                                hit: &hit,
+                                generated_full: &reasoning_acc,
+                                generated_kept: &hit.truncated,
+                                response_so_far: &content_acc,
+                                request,
+                                chunk_index,
+                                detector: None,
+                            },
+                        );
+                        reasoning_acc = hit.truncated;
+                        doom_loop_signals.push(hit.signal);
+                        truncated_for_repetition = true;
+                    }
+                }
+
+                if truncated_for_repetition {
+                    break;
                 }
 
                 for tc_delta in delta.tool_calls.into_iter() {
@@ -230,6 +282,11 @@ pub fn stream_chat_completions<'a>(
                 }
             }
 
+            if truncated_for_repetition {
+                finish_reason = Some(StopReason::Stop);
+                break;
+            }
+
             if chunk_has_content {
                 last_content_chunk_at = Instant::now();
             } else if last_content_chunk_at.elapsed() > idle_timeout {
@@ -254,13 +311,20 @@ pub fn stream_chat_completions<'a>(
             })
             .collect();
 
-        // Honor tool calls by overriding the stop reason if the model
-        // forgot to set it (mirrors the shell's behavior).
-        if !tool_calls.is_empty() {
+        // Tool calls override the stop reason, even an explicit `length`.
+        // NOTE: the Messages backend has the opposite precedence: Length wins there
+        // Load-bearing; don't "fix" here
+        if !truncated_for_repetition && !tool_calls.is_empty() {
+            if finish_reason == Some(StopReason::Length) {
+                tracing::warn!(
+                    request_id = %request_id,
+                    "tool calls mask a length-truncated response; arguments may be truncated"
+                );
+            }
             finish_reason = Some(StopReason::ToolCalls);
         }
 
-        // Build the trailing Assistant + any reasoning sibling.
+        // Build the trailing Assistant and any reasoning sibling
         let mut items: Vec<ConversationItem> = Vec::new();
         if first_choice_seen {
             if !reasoning_acc.is_empty() {
@@ -284,13 +348,29 @@ pub fn stream_chat_completions<'a>(
         let metrics =
             InferenceLatencyStats::from_timestamps(stream_start, &chunk_timestamps, stream_end);
 
+        decode_region
+            .span()
+            .record("ttlb_ms", metrics.time_to_last_byte_ms as i64);
+        decode_region
+            .span()
+            .record("chunk_count", metrics.chunk_count as i64);
+        if let Some(ttft) = metrics.time_to_first_token_ms {
+            decode_region.span().record("ttft_ms", ttft as i64);
+        }
+        if let Some(u) = usage.as_ref() {
+            decode_region
+                .span()
+                .record("output_tokens", u.completion_tokens as i64);
+        }
+        drop(decode_region);
+
         let response = ConversationResponse {
             items,
             stop_reason: finish_reason,
             usage,
             cost_usd_ticks,
             message_chunks_emitted: message_chunk_count,
-            doom_loop_signals: Vec::new(),
+            doom_loop_signals,
             stop_message: None,
             message_id: None,
             raw_stop_reason: None,
@@ -309,6 +389,13 @@ pub fn stream_chat_completions<'a>(
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    fn nth<T>(xs: &[T], i: usize) -> &T {
+        let Some(x) = xs.get(i) else {
+            panic!("expected item {i}, got {} items", xs.len());
+        };
+        x
+    }
     use std::pin::pin;
     use xai_grok_sampling_types::{
         ChatChunkChoice, ChatChunkDelta, FinishReason, Role, ToolCallDelta as ChunkToolCallDelta,
@@ -349,9 +436,22 @@ mod tests {
         }])
     }
 
+    fn reasoning_chunk(text: &str) -> ChatCompletionChunk {
+        make_chunk(vec![ChatChunkDelta {
+            role: Some(Role::Assistant),
+            content: None,
+            reasoning_content: Some(text.to_string()),
+            tool_calls: vec![],
+            tool_call_id: None,
+        }])
+    }
+
     fn final_chunk(reason: FinishReason) -> ChatCompletionChunk {
         let mut chunk = make_chunk(vec![ChatChunkDelta::default()]);
-        chunk.choices[0].finish_reason = Some(reason);
+        let Some(choice) = chunk.choices.first_mut() else {
+            panic!("expected a choice");
+        };
+        choice.finish_reason = Some(reason);
         chunk
     }
 
@@ -376,8 +476,11 @@ mod tests {
         .await;
 
         assert_eq!(events.len(), 2);
-        assert!(matches!(events[0], SamplingEvent::StreamStarted { .. }));
-        match &events[1] {
+        assert!(matches!(
+            nth(&events, 0),
+            SamplingEvent::StreamStarted { .. }
+        ));
+        match &nth(&events, 1) {
             SamplingEvent::Completed { response, .. } => {
                 assert!(response.is_empty());
             }
@@ -401,10 +504,12 @@ mod tests {
         ))
         .await;
 
-        // Expected sequence: StreamStarted, FirstToken, ChannelToken(Text)
-        // x 2, Completed.
-        assert!(matches!(events[0], SamplingEvent::StreamStarted { .. }));
-        assert!(matches!(events[1], SamplingEvent::FirstToken { .. }));
+        // Expected sequence: StreamStarted, FirstToken, two ChannelToken(Text), Completed
+        assert!(matches!(
+            nth(&events, 0),
+            SamplingEvent::StreamStarted { .. }
+        ));
+        assert!(matches!(nth(&events, 1), SamplingEvent::FirstToken { .. }));
 
         let text_tokens: Vec<&str> = events
             .iter()
@@ -439,7 +544,10 @@ mod tests {
             tool_calls: vec![],
             tool_call_id: None,
         }]);
-        reasoning_chunk.choices[0].finish_reason = None;
+        let Some(choice) = reasoning_chunk.choices.first_mut() else {
+            panic!("expected a choice");
+        };
+        choice.finish_reason = None;
 
         let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> = vec![
             Ok(reasoning_chunk),
@@ -455,7 +563,6 @@ mod tests {
         ))
         .await;
 
-        // FirstToken should appear exactly once.
         let first_token_count = events
             .iter()
             .filter(|e| matches!(e, SamplingEvent::FirstToken { .. }))
@@ -475,6 +582,9 @@ mod tests {
                         assert_eq!(text, "done");
                         saw_text = true;
                     }
+                    SamplingChannel::Narration => {
+                        panic!("chat completions never emits narration tokens")
+                    }
                 }
             }
         }
@@ -486,16 +596,86 @@ mod tests {
                     .reasoning_items()
                     .next()
                     .expect("reasoning sibling preserved");
-                let rs::SummaryPart::SummaryText(t) = &r.summary[0];
+                let Some(part) = r.summary.first() else {
+                    panic!("expected a summary part");
+                };
+                let rs::SummaryPart::SummaryText(t) = part;
                 assert_eq!(t.text, "thinking...");
             }
             other => panic!("expected Completed, got {other:?}"),
         }
     }
 
+    /// A text-only `length` finish completes with `stop_reason=Length` and the partial text preserved.
+    /// Deciding whether to fail or salvage the truncation belongs to `drive_l2`, not this transform.
+    #[tokio::test]
+    async fn length_finish_completes_with_length_stop() {
+        let raw = stream::iter::<Vec<Result<ChatCompletionChunk, SamplingError>>>(vec![
+            Ok(text_chunk("truncated answ")),
+            Ok(final_chunk(FinishReason::Length)),
+        ])
+        .boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await;
+
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.stop_reason, Some(StopReason::Length));
+                assert_eq!(response.assistant_text(), "truncated answ");
+            }
+            other => panic!("expected Completed(Length), got {other:?}"),
+        }
+    }
+
+    /// Pins the load-bearing precedence: tool calls override an explicit `length` finish (opposite of the Messages backend).
+    /// See the NOTE at the override site.
+    #[tokio::test]
+    async fn tool_calls_override_length_finish() {
+        let tool_chunk = make_chunk(vec![ChatChunkDelta {
+            role: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![ChunkToolCallDelta {
+                index: 0,
+                id: Some("call_cut".into()),
+                kind: Some("function".into()),
+                function: Some(ToolCallFunctionDelta {
+                    name: Some("do_thing".into()),
+                    arguments: Some("{\"x\": \"trunc".into()),
+                }),
+            }],
+            tool_call_id: None,
+        }]);
+        let raw = stream::iter::<Vec<Result<ChatCompletionChunk, SamplingError>>>(vec![
+            Ok(tool_chunk),
+            Ok(final_chunk(FinishReason::Length)),
+        ])
+        .boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await;
+
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
+                assert_eq!(response.tool_calls().len(), 1);
+            }
+            other => panic!("expected Completed(ToolCalls), got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn tool_call_stream_emits_deltas_and_assembles_final_call() {
-        // First chunk has id + name + part of arguments.
+        // First chunk has id, name, and part of arguments
         let chunk1 = make_chunk(vec![ChatChunkDelta {
             role: None,
             content: None,
@@ -511,7 +691,7 @@ mod tests {
             }],
             tool_call_id: None,
         }]);
-        // Second chunk has only argument fragment.
+        // Second chunk has only an argument fragment
         let chunk2 = make_chunk(vec![ChatChunkDelta {
             role: None,
             content: None,
@@ -561,23 +741,99 @@ mod tests {
             .collect();
 
         assert_eq!(deltas.len(), 2);
-        assert_eq!(deltas[0].0, 0);
-        assert_eq!(deltas[0].1.as_deref(), Some("call_abc"));
-        assert_eq!(deltas[0].2.as_deref(), Some("do_thing"));
-        assert_eq!(deltas[0].3.as_deref(), Some("{\"x\":"));
-        assert_eq!(deltas[1].1, None);
-        assert_eq!(deltas[1].2, None);
-        assert_eq!(deltas[1].3.as_deref(), Some("1}"));
+        assert_eq!(nth(&deltas, 0).0, 0);
+        assert_eq!(nth(&deltas, 0).1.as_deref(), Some("call_abc"));
+        assert_eq!(nth(&deltas, 0).2.as_deref(), Some("do_thing"));
+        assert_eq!(nth(&deltas, 0).3.as_deref(), Some("{\"x\":"));
+        assert_eq!(nth(&deltas, 1).1, None);
+        assert_eq!(nth(&deltas, 1).2, None);
+        assert_eq!(nth(&deltas, 1).3.as_deref(), Some("1}"));
 
         match events.last().unwrap() {
             SamplingEvent::Completed { response, .. } => {
                 let calls = response.tool_calls();
                 assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].id.as_ref(), "call_abc");
-                assert_eq!(calls[0].name, "do_thing");
-                assert_eq!(calls[0].arguments.as_ref(), "{\"x\":1}");
-                // Tool calls force ToolCalls stop reason.
+                assert_eq!(nth(calls, 0).id.as_ref(), "call_abc");
+                assert_eq!(nth(calls, 0).name, "do_thing");
+                assert_eq!(nth(calls, 0).arguments.as_ref(), "{\"x\":1}");
                 assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_tool_delta_without_arguments_assembles_from_later_fragments() {
+        let chunk1: ChatCompletionChunk = serde_json::from_str(
+            r#"{
+                "id": "chunk-1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "deepseek-chat",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": { "name": "read_file" }
+                        }]
+                    }
+                }]
+            }"#,
+        )
+        .expect("first DeepSeek tool delta omits arguments");
+        let chunk2: ChatCompletionChunk = serde_json::from_str(
+            r#"{
+                "id": "chunk-2",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "deepseek-chat",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "function": { "arguments": "{\"target_file\":\"src/main.rs\"}" }
+                        }]
+                    }
+                }]
+            }"#,
+        )
+        .expect("argument fragment");
+        let done: ChatCompletionChunk = serde_json::from_str(
+            r#"{
+                "id": "chunk-3",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "deepseek-chat",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "tool_calls"
+                }]
+            }"#,
+        )
+        .expect("finish");
+
+        let raw = stream::iter(vec![Ok(chunk1), Ok(chunk2), Ok(done)]).boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                let calls = response.tool_calls();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(nth(calls, 0).name, "read_file");
+                assert_eq!(
+                    nth(calls, 0).arguments.as_ref(),
+                    r#"{"target_file":"src/main.rs"}"#
+                );
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -624,8 +880,7 @@ mod tests {
         ))
         .await;
 
-        // Stream should emit StreamStarted, FirstToken, ChannelToken
-        // then Failed(IdleTimeout) when the stall hits the deadline.
+        // The stream emits StreamStarted, FirstToken, ChannelToken, then Failed(IdleTimeout) when the stall hits the deadline
         match events.last().unwrap() {
             SamplingEvent::Failed { error, .. } => {
                 assert_eq!(error.kind, crate::events::SamplingErrorKind::IdleTimeout);
@@ -650,8 +905,11 @@ mod tests {
         ))
         .await;
 
-        assert!(matches!(events[0], SamplingEvent::StreamStarted { .. }));
-        match &events[1] {
+        assert!(matches!(
+            nth(&events, 0),
+            SamplingEvent::StreamStarted { .. }
+        ));
+        match &nth(&events, 1) {
             SamplingEvent::ModelMetadata { metadata: m, .. } => {
                 assert_eq!(m.context_window, Some(8192));
                 assert_eq!(m.max_completion_tokens, Some(4096));
@@ -697,8 +955,7 @@ mod tests {
         }
     }
 
-    /// Server-reported cost lands on the response; the REST mapper's `0`
-    /// backfill means "unreported" and must yield `None`.
+    /// Server-reported cost lands on the response; the REST mapper's `0` backfill means "unreported" and must yield `None`.
     #[tokio::test]
     async fn cost_is_extracted_and_zero_is_unreported() {
         for (wire, expected) in [(Some(78), Some(78)), (Some(0), None), (None, None)] {
@@ -773,5 +1030,123 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn repeating_tail_truncates_and_completes_without_further_chunks() {
+        let unit = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWX";
+        assert_eq!(unit.chars().count(), 60);
+        let unit = format!("{unit}XXXX");
+        assert_eq!(unit.chars().count(), 64);
+        let chunks: Vec<Result<ChatCompletionChunk, SamplingError>> = vec![
+            Ok(text_chunk(&unit)),
+            Ok(text_chunk(&unit)),
+            Ok(text_chunk(&unit)),
+            Ok(text_chunk(&unit)),
+            Ok(text_chunk(&unit)),
+            Ok(final_chunk(FinishReason::Stop)),
+        ];
+        let raw = stream::iter(chunks).boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                let a = response.assistant().expect("assistant");
+                assert_eq!(a.content.as_ref(), unit.as_str());
+                assert_eq!(response.stop_reason, Some(StopReason::Stop));
+                assert_eq!(response.doom_loop_signals.len(), 1);
+                assert_eq!(
+                    response.doom_loop_signals[0].raw,
+                    "tail_repetition:4@response"
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        let text_tokens = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    SamplingEvent::ChannelToken {
+                        channel: SamplingChannel::Text,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            text_tokens, 4,
+            "fuse after the fourth copy; do not consume the fifth or the finish chunk"
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_phrase_carousel_truncates_without_further_chunks() {
+        let prefix = "The friction solve is in pxgSolveContactBlock.\n\nLet me look at it.\n\n";
+        let cycle = [
+            "Hmm — OK.\n\n",
+            "Hmm — done.\n\n",
+            "Hmm — writing.\n\n",
+            "Hmm — final.\n\n",
+            "Let me emit.\n\n",
+        ];
+        let greps = [
+            "Hmm — I'll grep repo-wide for sqrtInvInertia.\n\n",
+            "I'm emitting the grep now.\n\n",
+            "I need to break the loop. Emitting the grep for sqrtInvInertia.\n\n",
+        ];
+        let mut chunks: Vec<Result<ChatCompletionChunk, SamplingError>> =
+            vec![Ok(reasoning_chunk(prefix))];
+        for i in 0..8 {
+            for line in cycle {
+                chunks.push(Ok(reasoning_chunk(line)));
+            }
+            chunks.push(Ok(reasoning_chunk(greps[i % greps.len()])));
+        }
+        chunks.push(Ok(reasoning_chunk("Hmm — OK.\n\n")));
+        chunks.push(Ok(final_chunk(FinishReason::Stop)));
+        let raw = stream::iter(chunks).boxed();
+        let events = collect(stream_chat_completions(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+        ))
+        .await;
+        match events.last().unwrap() {
+            SamplingEvent::Completed { response, .. } => {
+                assert_eq!(response.stop_reason, Some(StopReason::Stop));
+                assert!(
+                    !response.doom_loop_signals.is_empty(),
+                    "carousel must record a thinking tail_repetition signal"
+                );
+                assert_eq!(
+                    response.doom_loop_signals[0].channel,
+                    xai_grok_sampling_types::THINKING_CHANNEL
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        let reasoning_tokens = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    SamplingEvent::ChannelToken {
+                        channel: SamplingChannel::Reasoning,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            reasoning_tokens < 1 + 8 * 7 + 1,
+            "fuse during the carousel; do not drain the remaining chunks, got {reasoning_tokens}"
+        );
     }
 }
